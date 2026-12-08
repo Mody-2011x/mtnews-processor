@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import uuid
@@ -5,9 +6,10 @@ import time
 from flask import Flask, request, jsonify, send_from_directory
 
 app = Flask(__name__)
-WORK = "/tmp/mtnews"
+WORK = os.environ.get("TMPDIR", "/tmp") + "/mtnews"
+os.makedirs(WORK, exist_ok=True)
 WATERMARK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "w4xmhqm.png")
-MAX_AGE_SECONDS = 3600
+MAX_AGE_SECONDS = 1800
 
 
 @app.after_request
@@ -29,13 +31,33 @@ def cleanup_old_files():
         pass
 
 
-def probe_duration(source: str) -> float:
+def probe_media(source: str) -> tuple[float, int, int]:
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=nw=1:nk=1", source],
+        ["ffprobe", "-v", "error",
+         "-show_entries", "format=duration:stream=width,height",
+         "-select_streams", "v:0",
+         "-of", "json", source],
         capture_output=True, text=True, timeout=180,
     )
-    return float(result.stdout.strip())
+    payload = json.loads(result.stdout or "{}")
+    duration = float(payload["format"]["duration"])
+    streams = payload.get("streams") or []
+    width = int(streams[0]["width"]) if streams else 1280
+    height = int(streams[0]["height"]) if streams else 720
+    return duration, width, height
+
+
+def container_memory() -> dict:
+    stats = {}
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                key, value = line.split(":", 1)
+                if key in ("MemTotal", "MemAvailable"):
+                    stats[key] = int(value.strip().split()[0]) // 1024
+    except OSError:
+        pass
+    return stats
 
 
 @app.post("/process")
@@ -56,32 +78,50 @@ def process():
 
     cleanup_old_files()
     job = uuid.uuid4().hex
+    os.makedirs(WORK, exist_ok=True)
     output = os.path.join(WORK, f"{job}.mp4")
 
     try:
-        duration = probe_duration(source)
+        duration, source_width, source_height = probe_media(source)
         keep = max(0.2, duration - trim)
         scale = size / 100.0
+        # Free tier has 512MB RAM: cap output to 720p, cap decoder+encoder to one thread,
+        # ultrafast preset, and precompute the watermark size instead of scale2ref so the
+        # filter graph never buffers extra frames.
+        output_width = min(1280, source_width) // 2 * 2
+        output_height = (round(source_height * output_width / source_width) // 2) * 2
+        wm_width = max(2, round(output_width * scale))
+        wm_height = max(2, round(output_height * scale))
+        filter_chain = (
+            f"[1:v]scale={wm_width}:{wm_height}[wm];"
+            "[0:v][wm]overlay=(W-w)/2:(H-h)/2:format=auto"
+        )
         command = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-threads", "1",
             "-i", source,
             "-i", WATERMARK,
-            "-filter_complex",
-            f"[1:v][0:v]scale2ref=w=iw*{scale:.4f}:h=ih*{scale:.4f}[wm][base];"
-            f"[base][wm]overlay=(W-w)/2:(H-h)/2:format=auto",
+            "-filter_complex", filter_chain,
             "-map", "0:v:0", "-map", "0:a:0?",
             "-t", f"{keep:.3f}",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+            "-threads", "1",
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
+            "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart",
             output,
         ]
         result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
         if result.returncode != 0 or not os.path.isfile(output) or os.path.getsize(output) < 1024:
+            killed_by_signal = result.returncode is not None and result.returncode < 0
+            if killed_by_signal:
+                error = "تم إنهاء التحويل بسبب نفاد الذاكرة على الخطة المجانية (512 ميجابايت)"
+            else:
+                error = "فشل تحويل الفيديو على السيرفر"
             return jsonify(
-                error="فشل تحويل الفيديو على السيرفر",
+                error=error,
                 detail=(result.stderr or "")[-800:] or None,
+                returncode=result.returncode,
             ), 500
         return jsonify(outputUrl=f"{request.host_url}files/{job}.mp4")
     except subprocess.TimeoutExpired:
@@ -101,9 +141,11 @@ def files(name: str):
 
 @app.get("/health")
 def health():
-    return jsonify(ok=True)
+    memory = container_memory()
+    return jsonify(ok=True, memoryMb=memory)
 
 
 if __name__ == "__main__":
     os.makedirs(WORK, exist_ok=True)
-    app.run(host="0.0.0.0", port=7860)
+    port = int(os.environ.get("PORT", "7860"))
+    app.run(host="0.0.0.0", port=port)
